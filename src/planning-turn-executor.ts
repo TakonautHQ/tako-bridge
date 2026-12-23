@@ -11,9 +11,19 @@
  * so the Planner sees the same shape of instruction + ADRs in force,
  * regardless of which executor ran the turn.
  */
-import { chmodSync, rmSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+
+import {
+	GRILL_BLOCK_RETRY_PROMPT,
+	GRILL_OUTPUT_FORM,
+	lastGrillBlock,
+	needsGrillBlock,
+	withGrillBlock,
+} from "./grill-block";
 
 import type { PlanningTurnAdrSnapshot, PlanningTurnExecutor } from "./planning-turns";
 import { fenceNonce, fenceUntrustedData } from "./prompt-fence";
@@ -300,7 +310,7 @@ ${continuity}
 THE TEAM ASKS:
 ${fenceUntrustedData("TEAM INSTRUCTION", nonce, instruction)}
 
-Respond in Markdown with your draft thinking and conclusion. Cite files (path:line) or ADRs you used.`;
+${needsGrillBlock(instruction) ? GRILL_OUTPUT_FORM : "Respond in Markdown with your draft thinking and conclusion. Cite files (path:line) or ADRs you used."}`;
 }
 
 function killProcessGroup(child: SpawnedPlanningProcess): void {
@@ -337,6 +347,24 @@ function extractTextDelta(line: string): string | null {
 	const inner = event.assistantMessageEvent;
 	if (!inner || inner.type !== "text_delta" || typeof inner.delta !== "string") return null;
 	return inner.delta;
+}
+
+/** The text of a finished assistant message (a `message_end` event), or null for any other line. */
+function extractAssistantMessageEnd(line: string): string | null {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(line);
+	} catch {
+		return null;
+	}
+	if (!parsed || typeof parsed !== "object") return null;
+	const event = parsed as { type?: unknown; message?: { role?: unknown; content?: unknown } };
+	if (event.type !== "message_end" || event.message?.role !== "assistant") return null;
+	const content = Array.isArray(event.message.content) ? event.message.content : [];
+	return content
+		.filter((part): part is { type: "text"; text: string } => part?.type === "text" && typeof part.text === "string")
+		.map((part) => part.text)
+		.join("");
 }
 
 /**
@@ -414,28 +442,39 @@ export function createPlanningTurnExecutor(
 				adrSnapshot,
 				session ? { askerName: asker?.name, messageTag, branchTitle } : undefined,
 			);
+			// A turn that needs a takonaut-grill block may ask once more for it in
+			// the same session. Without a hosted session it gets a private
+			// throwaway one (0700), removed when the turn ends.
+			const blockTurn = needsGrillBlock(instruction);
+			const throwawaySessionDir = !session && blockTurn ? mkdtempSync(join(tmpdir(), "tako-planning-")) : null;
+			const throwawaySessionId = randomUUID();
+			const sessionArgs = (retry: boolean): string[] =>
+				// A hosted Grill continues its one session (found by id and this
+				// worktree as cwd); otherwise every turn is throwaway.
+				// A branch's first turn forks the main session into its own (Phase 2);
+				// the block retry continues that new session.
+				session
+					? [
+							"--session-dir",
+							session.dir,
+							...(session.forkFrom && !retry ? ["--fork", session.forkFrom] : []),
+							"--session-id",
+							session.id,
+						]
+					: throwawaySessionDir
+						? ["--session-dir", throwawaySessionDir, "--session-id", throwawaySessionId]
+						: ["--no-session"];
 			// The prompt (instruction plus ADR text) never goes on argv: it would
 			// otherwise sit in a process listing for any other local user to read
 			// (L4). It is piped on stdin instead; Pi's own `--print` mode already
 			// reads piped stdin as the initial message when no positional prompt
 			// argument is given.
-			const args = [
+			const argsFor = (retry: boolean): string[] => [
 				...baseArgs,
 				"--print",
 				"--mode",
 				"json",
-				// A hosted Grill continues its one session (found by id and this
-				// worktree as cwd); otherwise every turn is throwaway.
-				// A branch's first turn forks the main session into its own (Phase 2).
-				...(session
-					? [
-							"--session-dir",
-							session.dir,
-							...(session.forkFrom ? ["--fork", session.forkFrom] : []),
-							"--session-id",
-							session.id,
-						]
-					: ["--no-session"]),
+				...sessionArgs(retry),
 				// Grill v2 1H: the Grill so far rides in the system prompt, so a
 				// rebuilt session has it and compaction never drops it. From a
 				// private file, never argv; fenced, since members wrote it.
@@ -473,121 +512,185 @@ export function createPlanningTurnExecutor(
 				TAKONAUT_PLANNING_WORKTREE: resolve(worktreeRoot),
 			};
 
-			const child = options.spawn(command, args, { cwd: worktreeRoot, env });
+			const deadline = Date.now() + timeoutMs;
 			try {
-				child.stdin?.write(prompt, "utf8");
-				child.stdin?.end();
-			} catch {
-				// A dead-on-arrival child surfaces through its own "error"/"exit" event below.
+				const first = await runChild(argsFor(false), prompt, true, timeoutMs);
+				if (!blockTurn) return { outputMarkdown: first.text };
+				const finalText = first.messages.at(-1) ?? first.text;
+				const outputMarkdown = await withGrillBlock(
+					first.text,
+					finalText,
+					first.messages.slice(0, -1),
+					async () => {
+						const remaining = deadline - Date.now();
+						if (remaining < 1_000) return null;
+						options.onEvent?.("planning_turn_block_retry");
+						try {
+							const retry = await runChild(argsFor(true), GRILL_BLOCK_RETRY_PROMPT, false, remaining);
+							return retry.messages.at(-1) ?? retry.text;
+						} catch (error) {
+							if (signal?.aborted) throw error;
+							options.onEvent?.("planning_turn_block_retry_failed", {
+								error: error instanceof Error ? error.message : String(error),
+							});
+							return null;
+						}
+					},
+					maxOutputChars,
+				);
+				if (!lastGrillBlock(outputMarkdown)) options.onEvent?.("planning_turn_block_missing");
+				return { outputMarkdown };
+			} finally {
+				if (throwawaySessionDir) rmSync(throwawaySessionDir, { recursive: true, force: true });
 			}
-			const activeEntry: ActivePlanningChild = { kill: () => killProcessGroup(child), worktreeRoot };
-			activePlanningChildren.add(activeEntry);
 
-			return await new Promise<{ outputMarkdown: string }>((resolvePromise, reject) => {
-				let fullText = "";
-				let pending = "";
-				let settled = false;
-				let stdoutBuffer = "";
-				let flushTimer: ReturnType<typeof setInterval> | null = null;
-				let cleanupAbort = () => {};
+			/**
+			 * Runs one headless Pi child: the prompt on stdin, text deltas streamed
+			 * as drafts when ``stream`` is set. Resolves with all streamed text
+			 * (finished assistant messages separated by a blank line) and the text
+			 * of each finished assistant message.
+			 */
+			function runChild(
+				args: string[],
+				input: string,
+				stream: boolean,
+				childTimeoutMs: number,
+			): Promise<{ text: string; messages: string[] }> {
+				const child = options.spawn(command, args, { cwd: worktreeRoot, env });
+				try {
+					child.stdin?.write(input, "utf8");
+					child.stdin?.end();
+				} catch {
+					// A dead-on-arrival child surfaces through its own "error"/"exit" event below.
+				}
+				const activeEntry: ActivePlanningChild = { kill: () => killProcessGroup(child), worktreeRoot };
+				activePlanningChildren.add(activeEntry);
 
-				const flush = () => {
-					if (!pending) return;
-					const text = pending;
-					pending = "";
-					try {
-						onDraft(text);
-					} catch {
-						// A failed/slow stream relay must never abort the turn itself.
-					}
-				};
+				return new Promise<{ text: string; messages: string[] }>((resolvePromise, reject) => {
+					let fullText = "";
+					let pending = "";
+					const messages: string[] = [];
+					let messageEnded = false;
+					let settled = false;
+					let stdoutBuffer = "";
+					let flushTimer: ReturnType<typeof setInterval> | null = null;
+					let cleanupAbort = () => {};
 
-				const finish = (result: { ok: true; outputMarkdown: string } | { ok: false; error: Error }) => {
-					if (settled) return;
-					settled = true;
-					activePlanningChildren.delete(activeEntry);
-					if (flushTimer) clearInterval(flushTimer);
-					flush();
-					if (timeoutHandle) clearTimeout(timeoutHandle);
-					cleanupAbort();
-					if (result.ok) resolvePromise({ outputMarkdown: result.outputMarkdown });
-					else reject(result.error);
-				};
+					const flush = () => {
+						if (!pending) return;
+						const text = pending;
+						pending = "";
+						if (!stream) return;
+						try {
+							onDraft(text);
+						} catch {
+							// A failed/slow stream relay must never abort the turn itself.
+						}
+					};
 
-				const timeoutHandle = setTimeout(() => {
-					options.onEvent?.("planning_turn_timed_out", { timeoutMs });
-					killProcessGroup(child);
-					finish({
-						ok: false,
-						error: new Error(`Planning turn timed out after ${Math.round(timeoutMs / 1000)}s`),
-					});
-				}, timeoutMs);
+					const append = (text: string) => {
+						if (fullText.length < maxOutputChars) {
+							fullText += text;
+							pending += text;
+						}
+						if (pending.length >= streamBatchChars) flush();
+					};
 
-				// N1: the lease-renewal loop aborts this signal when the server reports
-				// the claim binding is no longer active, so the child is killed instead
-				// of running on uselessly once the turn can never complete or stream.
-				if (signal) {
-					const onAbort = () => {
+					const finish = (result: { ok: true } | { ok: false; error: Error }) => {
+						if (settled) return;
+						settled = true;
+						activePlanningChildren.delete(activeEntry);
+						if (flushTimer) clearInterval(flushTimer);
+						flush();
+						if (timeoutHandle) clearTimeout(timeoutHandle);
+						cleanupAbort();
+						if (result.ok) resolvePromise({ text: fullText, messages });
+						else reject(result.error);
+					};
+
+					const timeoutHandle = setTimeout(() => {
+						options.onEvent?.("planning_turn_timed_out", { timeoutMs });
 						killProcessGroup(child);
 						finish({
 							ok: false,
-							error:
-								signal.reason instanceof Error
-									? signal.reason
-									: new Error(String(signal.reason ?? "Planning turn aborted")),
+							error: new Error(`Planning turn timed out after ${Math.round(timeoutMs / 1000)}s`),
 						});
-					};
-					if (signal.aborted) onAbort();
-					else {
-						signal.addEventListener("abort", onAbort);
-						cleanupAbort = () => signal.removeEventListener("abort", onAbort);
-					}
-				}
+					}, childTimeoutMs);
 
-				flushTimer = setInterval(flush, streamIntervalMs);
-
-				child.stdout?.on("data", (chunk: Buffer | string) => {
-					stdoutBuffer += chunk.toString("utf8");
-					const lines = stdoutBuffer.split("\n");
-					stdoutBuffer = lines.pop() ?? "";
-					for (const line of lines) {
-						if (!line.trim()) continue;
-						const delta = extractTextDelta(line);
-						if (delta === null) continue;
-						if (fullText.length < maxOutputChars) {
-							fullText += delta;
-							pending += delta;
+					// N1: the lease-renewal loop aborts this signal when the server reports
+					// the claim binding is no longer active, so the child is killed instead
+					// of running on uselessly once the turn can never complete or stream.
+					if (signal) {
+						const onAbort = () => {
+							killProcessGroup(child);
+							finish({
+								ok: false,
+								error:
+									signal.reason instanceof Error
+										? signal.reason
+										: new Error(String(signal.reason ?? "Planning turn aborted")),
+							});
+						};
+						if (signal.aborted) onAbort();
+						else {
+							signal.addEventListener("abort", onAbort);
+							cleanupAbort = () => signal.removeEventListener("abort", onAbort);
 						}
-						if (pending.length >= streamBatchChars) flush();
 					}
-				});
 
-				let stderrTail = "";
-				child.stderr?.on("data", (chunk: Buffer | string) => {
-					stderrTail = (stderrTail + chunk.toString("utf8")).slice(-4_000);
-				});
+					flushTimer = setInterval(flush, streamIntervalMs);
 
-				child.on("error", (error) => {
-					finish({ ok: false, error });
-				});
+					child.stdout?.on("data", (chunk: Buffer | string) => {
+						stdoutBuffer += chunk.toString("utf8");
+						const lines = stdoutBuffer.split("\n");
+						stdoutBuffer = lines.pop() ?? "";
+						for (const line of lines) {
+							if (!line.trim()) continue;
+							const delta = extractTextDelta(line);
+							if (delta !== null) {
+								// The next assistant message starts on its own lines, so a
+								// block's closing fence is never joined to the next text.
+								if (messageEnded && fullText && delta) {
+									append(fullText.endsWith("\n\n") ? "" : fullText.endsWith("\n") ? "\n" : "\n\n");
+								}
+								if (delta) messageEnded = false;
+								append(delta);
+								continue;
+							}
+							const finished = extractAssistantMessageEnd(line);
+							if (finished === null) continue;
+							messages.push(finished);
+							messageEnded = true;
+						}
+					});
 
-				child.on("exit", (code) => {
-					if (code === 0) {
-						finish({ ok: true, outputMarkdown: fullText });
-					} else {
-						// A short, generic reason plus a bounded, secret-scrubbed excerpt
-						// at most (L4): this error string is sent to the server as-is by
-						// completePlanningTurn, and raw model/tool stderr is untrusted.
-						const excerpt = redactSensitiveValues(stderrTail).slice(-STDERR_EXCERPT_MAX_CHARS);
-						finish({
-							ok: false,
-							error: new Error(
-								`Planning turn's Pi process failed (exit code ${code})${excerpt ? `: ${excerpt}` : ""}`,
-							),
-						});
-					}
+					let stderrTail = "";
+					child.stderr?.on("data", (chunk: Buffer | string) => {
+						stderrTail = (stderrTail + chunk.toString("utf8")).slice(-4_000);
+					});
+
+					child.on("error", (error) => {
+						finish({ ok: false, error });
+					});
+
+					child.on("exit", (code) => {
+						if (code === 0) {
+							finish({ ok: true });
+						} else {
+							// A short, generic reason plus a bounded, secret-scrubbed excerpt
+							// at most (L4): this error string is sent to the server as-is by
+							// completePlanningTurn, and raw model/tool stderr is untrusted.
+							const excerpt = redactSensitiveValues(stderrTail).slice(-STDERR_EXCERPT_MAX_CHARS);
+							finish({
+								ok: false,
+								error: new Error(
+									`Planning turn's Pi process failed (exit code ${code})${excerpt ? `: ${excerpt}` : ""}`,
+								),
+							});
+						}
+					});
 				});
-			});
+			}
 		},
 	};
 }

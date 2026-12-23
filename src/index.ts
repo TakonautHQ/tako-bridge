@@ -125,6 +125,7 @@ import {
 import { createPlanningTurnExecutor, installPlanningTurnExitHandlers } from "./planning-turn-executor.js";
 import { spawn as spawnChildProcess } from "node:child_process";
 import {
+	describeRecentWorkLink,
 	describeWorkLink,
 	detectWorkLinkCandidate,
 	loadRecentLinks,
@@ -2261,7 +2262,7 @@ export default function takonautExtension(pi: ExtensionAPI): void {
 		return result;
 	}
 
-	/** Link from the active Run or branch; ask before reusing the last link. */
+	/** Link from the active Run or branch; only name the last link (no question). */
 	async function autoLinkWork(
 		ctx: ExtensionContext,
 		c: TakonautConfig,
@@ -2284,12 +2285,9 @@ export default function takonautExtension(pi: ExtensionAPI): void {
 		});
 		if (!candidate) return;
 		if (candidate.source === "recent") {
-			if (!ctx.hasUI) return;
-			const ok = await ctx.ui.confirm(
-				"Link Task",
-				`Continue working on ${candidate.taskKey}?`,
-			);
-			if (!ok) return;
+			// A confirm here blocks the session in Needs you; a note does not.
+			if (ctx.hasUI) note(ctx, describeRecentWorkLink(candidate.taskKey));
+			return;
 		}
 		try {
 			const result = await linkWork(ctx, c, conn, {
@@ -2439,6 +2437,11 @@ export default function takonautExtension(pi: ExtensionAPI): void {
 			return { action: "continue" };
 		}
 		if (workLink.snapshot()) return { action: "continue" };
+		// A Run in flight is this session's Task, even if its link failed.
+		const run = activeRunFor(ctx);
+		if (run && !TERMINAL_AGENTIC_STATUSES.has(run.status)) {
+			return { action: "continue" };
+		}
 		if (workLinkMode === "required") {
 			if (await requireWorkLink(ctx)) return { action: "continue" };
 			note(
@@ -2748,7 +2751,17 @@ export default function takonautExtension(pi: ExtensionAPI): void {
 				};
 				saveActiveAgenticRun(active);
 				startTelemetry(ctx, c, active);
-				void refreshPanel(ctx, c);
+				// Track time against the Run's Task once activation has moved it.
+				// A blocked Run keeps its Task in place: linking could move it and
+				// break the activation retry.
+				if (activation.activated) {
+					await linkWork(ctx, c, conn, {
+						taskKey: started.task_key,
+						linkSource: "run",
+					}).catch(() => void refreshPanel(ctx, c));
+				} else {
+					void refreshPanel(ctx, c);
+				}
 				note(
 					ctx,
 					activation.activated

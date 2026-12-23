@@ -51,6 +51,18 @@ const mocks = vi.hoisted(() => ({
 	listTools: vi.fn(),
 	callTool: vi.fn(),
 	listStartableTasks: vi.fn(),
+	linkWorkSession: vi.fn(async (input: any) => ({
+		work_session_id: "ws-1",
+		task_key: input.taskKey ?? null,
+		task_title: input.taskKey ? "Linked Task" : null,
+		no_task_reason: input.noTaskReason ?? null,
+		moved_to: null,
+		warnings: [],
+		started_at: "2026-10-27T00:00:00Z",
+	})),
+	heartbeatWorkSession: vi.fn(async () => ({})),
+	endWorkSession: vi.fn(async () => ({})),
+	getBridgeWorkPolicy: vi.fn(async () => ({ work_link_mode: "nudge" })),
 	searchCapabilities: vi.fn(),
 	readCapability: vi.fn(),
 	prepareAction: vi.fn(),
@@ -170,6 +182,10 @@ vi.mock("../src/client", () => ({
 		listTools = mocks.listTools;
 		callTool = mocks.callTool;
 		listStartableTasks = mocks.listStartableTasks;
+		linkWorkSession = mocks.linkWorkSession;
+		heartbeatWorkSession = mocks.heartbeatWorkSession;
+		endWorkSession = mocks.endWorkSession;
+		getBridgeWorkPolicy = mocks.getBridgeWorkPolicy;
 		searchCapabilities = mocks.searchCapabilities;
 		readCapability = mocks.readCapability;
 		prepareAction = mocks.prepareAction;
@@ -218,6 +234,8 @@ vi.mock("../src/context", () => ({
 
 vi.mock("../src/git", () => ({
 	runGitHubPreflight: mocks.runGitHubPreflight,
+	normalizeGitHubRemote: (remote: string) =>
+		remote.trim().replace(/^git@github\.com:|^https:\/\/github\.com\//, "github.com/").replace(/\.git$/, ""),
 	collectAgenticWorkspaceCompletionEvidence:
 		mocks.collectAgenticWorkspaceCompletionEvidence,
 	fromPiExecResult: (result: any) => ({
@@ -226,6 +244,18 @@ vi.mock("../src/git", () => ({
 		exitCode: result.exitCode ?? result.code ?? 0,
 	}),
 }));
+
+// Keep link memory in this process; never write the developer's ~/.takonaut.
+vi.mock("../src/work-link", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("../src/work-link")>();
+	return {
+		...actual,
+		loadRecentLinks: () => ({}),
+		saveRecentLink: () => undefined,
+		loadStagePreferences: () => ({}),
+		saveStagePreference: () => undefined,
+	};
+});
 
 vi.mock("../src/state", () => ({
 	saveActiveAgenticRun: mocks.saveActiveAgenticRun,
@@ -2425,6 +2455,76 @@ describe("Takonaut Pi Agentic Delivery lifecycle", () => {
 			expect.stringContaining("activated"),
 			"info",
 		);
+	});
+
+	it("links the session to the started Task so the link nudge stops", async () => {
+		const { commands, events } = setup();
+		const notify = vi.fn();
+		const ctx = { ...commandContext(notify), mode: "tui" };
+		await events.get("session_start")?.({}, ctx);
+
+		await commands.get("tako-start")?.("PAY-142", ctx);
+
+		expect(mocks.linkWorkSession).toHaveBeenCalledWith(
+			expect.objectContaining({ taskKey: "PAY-142", linkSource: "run" }),
+		);
+		await events.get("input")?.({ source: "interactive", text: "go" }, ctx);
+		expect(notify).not.toHaveBeenCalledWith(
+			expect.stringContaining("No Task linked"),
+			"warning",
+		);
+		await events.get("session_shutdown")?.({}, ctx);
+	});
+
+	it("does not link while activation is blocked, so the Task stays put", async () => {
+		mocks.activateAgenticDelivery.mockImplementationOnce(async () => ({
+			activated: false,
+			status: "blocked",
+			executor_phase: "provisioning",
+			version: 3,
+			blocker: "Exit gate blocked activation",
+		}));
+		const { commands } = setup();
+		await commands.get("tako-start")?.("PAY-142", commandContext());
+		expect(mocks.linkWorkSession).not.toHaveBeenCalled();
+	});
+
+	it("treats an active Run as linked even when its link could not be recorded", async () => {
+		mocks.linkWorkSession.mockRejectedValue(new Error("offline"));
+		try {
+			const { commands, events } = setup();
+			const notify = vi.fn();
+			const ctx = { ...commandContext(notify), mode: "tui" };
+			await events.get("session_start")?.({}, ctx);
+			await commands.get("tako-start")?.("PAY-142", ctx);
+
+			const result = await events.get("input")?.(
+				{ source: "interactive", text: "go" },
+				ctx,
+			);
+
+			expect(result).toEqual({ action: "continue" });
+			expect(notify).not.toHaveBeenCalledWith(
+				expect.stringContaining("No Task linked"),
+				"warning",
+			);
+			await events.get("session_shutdown")?.({}, ctx);
+		} finally {
+			mocks.linkWorkSession.mockReset();
+		}
+	});
+
+	it("says in the panel when this session has no Task linked", async () => {
+		const { events } = setup();
+		const ctx = { ...commandContext(), mode: "tui" };
+		mocks.panelSettings.refreshSeconds = 0;
+		await events.get("session_start")?.({}, ctx);
+		await vi.waitFor(() =>
+			expect(renderPanel(ctx, 100).join("\n")).toContain(
+				"No Task linked in this session",
+			),
+		);
+		await events.get("session_shutdown")?.({}, ctx);
 	});
 
 	it("rejects an invalid signed manifest before worktree or activation writes", async () => {

@@ -27,6 +27,7 @@ export const PLANNER_ALLOWED_MCP_TOOLS: ReadonlySet<string> = new Set([
 	"list_work_items",
 	"get_work_item",
 	"get_work_item_dependencies",
+	"get_trace",
 	"get_task_dependencies",
 	"get_sprint_blockers",
 	// projects.read

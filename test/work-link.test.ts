@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
 	DONT_MOVE,
+	describeRecentWorkLink,
 	describeWorkLink,
 	detectWorkLinkCandidate,
 	loadRecentLinks,
@@ -307,6 +308,14 @@ describe("describeWorkLink", () => {
 		);
 		expect(describeWorkLink(linkResult({ moved_to: "Review" }))).toBe(
 			"Working on TP-2 · Try it\nMoved to Review.",
+		);
+	});
+});
+
+describe("describeRecentWorkLink", () => {
+	it("names the last Task and the link command, without asking", () => {
+		expect(describeRecentWorkLink("TP-002")).toBe(
+			"Last Task here: TP-002. Run /tako-link TP-002 to link it.",
 		);
 	});
 });

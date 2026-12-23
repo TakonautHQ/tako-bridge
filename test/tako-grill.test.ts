@@ -419,6 +419,21 @@ describe("Tako Grill protocol", () => {
 		expect(prompt).toContain("status open");
 	});
 
+	it("asks the Planner to name the use case and Mockup each proposed child comes from", async () => {
+		const grill = await loadGrillModule();
+		const prompt = (grill.buildTakoGrillProtocolPrompt as (input: unknown) => string)({
+			sessionId: "5228dbb1-60a7-4ea8-aa12-4b6876df7894",
+			parent: { id: "876540a9-670a-47df-bc7b-c8a9253e6b24", title: "Clinic booking", levelName: "Feature" },
+			target: { kind: "task", levelName: "Task" },
+			approvedEvidence: "{}",
+		});
+		expect(prompt).toContain("fields.use_case_id");
+		expect(prompt).toContain("fields.use_case_mockup_id");
+		const fields = grill.TAKO_GRILL_CHILD_FIELDS as Set<string>;
+		expect(fields.has("use_case_id")).toBe(true);
+		expect(fields.has("use_case_mockup_id")).toBe(true);
+	});
+
 	it("paginates attributed answers, open questions, and live Decisions when resuming a shared session", async () => {
 		const grill = await loadGrillModule();
 		const sessionId = "5228dbb1-60a7-4ea8-aa12-4b6876df7894";

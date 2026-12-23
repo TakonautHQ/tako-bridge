@@ -396,11 +396,17 @@ describe("Tako Bridge responsive panel", () => {
 			expect(lines[2]).toContain("● LINKED TP-2");
 		});
 
-		it("stays hidden when nothing is linked and no Run is active", () => {
+		it("says so when nothing is linked and no Run is active", () => {
 			const run = { taskKey: "TP-9", executorPhase: "completed" };
-			const text = plain(render(100, { ...idle, run, runActive: false })).join("\n");
-			expect(text).not.toContain("DELIVERING");
-			expect(text).not.toContain("LINKED");
+			const lines = plain(render(100, { ...idle, run, runActive: false, workLink: null }));
+			expect(lines[1]).toMatch(/○ No Task linked in this session.*\/tako-link/);
+			expect(lines.join("\n")).not.toContain("DELIVERING");
+		});
+
+		it("does not claim no link when an active Run covers the session", () => {
+			const run = { taskKey: "TP-9", executorPhase: "planning" };
+			const text = plain(render(100, { ...idle, run, runActive: true, workLink: null })).join("\n");
+			expect(text).not.toContain("No Task linked");
 		});
 
 		it("keeps the frame intact on narrow terminals", () => {

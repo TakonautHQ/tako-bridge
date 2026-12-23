@@ -192,15 +192,22 @@ describe("Pi package manifest", () => {
 		tempHomes.push(home);
 		const extractedPackage = packAndInstallDependencies(home);
 		expect(existsSync(join(extractedPackage, "src", "index.ts"))).toBe(true);
-		expect(readFileSync(join(extractedPackage, ".npmrc"), "utf-8")).toBe(
-			"audit=false\nfund=false\n",
-		);
+		// npm and bun never pack .npmrc, even when "files" lists it. The Bridge
+		// installs from git (`pi install git:...`), and the clone's own .npmrc
+		// turns off the install audit (checked in the next test).
+		expect(existsSync(join(extractedPackage, ".npmrc"))).toBe(false);
 		expect(existsSync(join(extractedPackage, "src", "runner.ts"))).toBe(false);
 		expect(existsSync(join(extractedPackage, "src", "runner-cli.ts"))).toBe(
 			false,
 		);
 		expect(existsSync(join(extractedPackage, "test"))).toBe(false);
 	}, 30_000);
+
+	it("turns off npm's audit and funding notes for a git install", () => {
+		expect(readFileSync(join(packageRoot, ".npmrc"), "utf-8")).toBe(
+			"audit=false\nfund=false\n",
+		);
+	});
 
 	it("installs packed production dependencies with npm", () => {
 		const home = mkdtempSync(join(tmpdir(), "tako-bridge-npm-install-"));

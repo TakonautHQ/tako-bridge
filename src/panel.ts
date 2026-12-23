@@ -66,6 +66,7 @@ export interface BridgePanelData {
 	run: PanelRun | null;
 	/** The Run is still in flight (not completed, cancelled or abandoned). */
 	runActive?: boolean;
+	/** null: known to be unlinked; undefined: link state not tracked. */
 	workLink?: PanelWorkLink | null;
 	showRun: boolean;
 	showStandup: boolean;
@@ -485,7 +486,10 @@ function updateIndicator(
 	];
 }
 
-/** One line each for an active Run and a Task link, folded when they match. */
+/**
+ * One line each for an active Run and a Task link, folded when they match;
+ * a reminder line when the session is known to be unlinked.
+ */
 function activeWorkIndicator(
 	theme: PanelTheme,
 	width: number,
@@ -494,6 +498,16 @@ function activeWorkIndicator(
 	const lines: string[] = [];
 	const run = data.runActive ? data.run : null;
 	const link = data.workLink ?? null;
+	if (!run && data.workLink === null) {
+		return [
+			framedSplitLine(
+				theme,
+				width,
+				[{ text: " ○ No Task linked in this session", tone: "muted" }],
+				[{ text: "/tako-link ", tone: "accent", strong: true }],
+			),
+		];
+	}
 	const linkedToRun = Boolean(run && link?.taskKey === run.taskKey);
 	if (run) {
 		lines.push(

@@ -219,7 +219,8 @@ export function describeWorkLink(result: WorkLinkResult): string {
 /**
  * Pick the Task this session is most likely working on.
  * Active Run beats branch name; the branch beats the last link for this repo.
- * A `recent` candidate must be confirmed by the developer before linking.
+ * A `recent` candidate is never linked by itself: the session shows
+ * `describeRecentWorkLink` and the developer runs /tako-link.
  */
 export function detectWorkLinkCandidate(input: {
 	activeRunTaskKey?: string | null;
@@ -231,6 +232,11 @@ export function detectWorkLinkCandidate(input: {
 	if (fromBranch) return { taskKey: fromBranch, source: "branch" };
 	const recent = input.git.repoRoot ? input.recent[input.git.repoRoot] : undefined;
 	return recent ? { taskKey: recent.taskKey, source: "recent" } : null;
+}
+
+/** Quiet session-start note for the last Task linked in this repository. */
+export function describeRecentWorkLink(taskKey: string): string {
+	return `Last Task here: ${taskKey}. Run /tako-link ${taskKey} to link it.`;
 }
 
 export interface CurrentWorkLink {
